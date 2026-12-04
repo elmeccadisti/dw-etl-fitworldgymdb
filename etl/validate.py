@@ -1,602 +1,521 @@
 
 """
-VALIDATION stage
+VALIDATE stage
 
-Source:
-    staging_db.oltp
-    staging_db.dw
-
-Target:
-    dw_db.public
-
-Checks:
-    1. Row count
-    2. Fact grain
-    3. Revenue totals
-    4. Referential integrity
-    5. Duplicate business keys
-    6. Required NULL values
+Validates:
+1. Row counts between staging DW and final DW
+2. Fact grain
+3. Revenue totals
+4. Referential integrity
+5. Duplicate business keys
+6. NULL values
 """
-
-from decimal import Decimal
-
-from psycopg2 import sql
 
 from etl.db import get_connection
 
 
 # =====================================================
-# 1. CONFIGURATION
+# 1. HELPER FUNCTIONS
 # =====================================================
 
-TABLES = [
-    "dim_date",
-    "dim_member",
-    "dim_membership",
-    "dim_pass_category",
-    "dim_merchandise",
-    "dim_corporate_customer",
-    "dim_event_type",
-    "fact_membership_sales",
-    "fact_guest_pass_sales",
-    "fact_merchandise_sales",
-    "fact_event_sales"
-]
+def get_value(conn, query, params=None):
+    cur = conn.cursor()
+    cur.execute(query, params or ())
+    result = cur.fetchone()[0]
+    cur.close()
+    return result
 
-FACT_GRAIN_CHECKS = [
-    (
-        "fact_membership_sales",
-        """
-        SELECT COUNT(*)
-        FROM oltp.member
-        WHERE msdatepayed IS NOT NULL
-        """
-    ),
-    (
-        "fact_guest_pass_sales",
-        """
-        SELECT COUNT(*)
-        FROM oltp.one_day_guest_pass
-        """
-    ),
-    (
-        "fact_merchandise_sales",
-        """
-        SELECT COUNT(*)
-        FROM oltp.sold_via
-        """
-    ),
-    (
-        "fact_event_sales",
-        """
-        SELECT COUNT(*)
-        FROM dw.fact_event_sales
-        """
+
+def get_row_count(conn, table):
+    return get_value(
+        conn,
+        f"SELECT COUNT(*) FROM {table}"
     )
-]
 
 
 # =====================================================
-# 2. HELPER FUNCTIONS
+# 2. ROW COUNT VALIDATION
 # =====================================================
 
-def get_value(conn, query):
-    with conn.cursor() as cur:
-        cur.execute(query)
-        return cur.fetchone()[0]
-
-
-def print_result(name, passed, detail=""):
-    status = "PASS" if passed else "FAIL"
-
-    print(f"{name}: {status}")
-
-    if detail:
-        print(f"  {detail}")
-
-
-# =====================================================
-# 3. ROW COUNT VALIDATION
-# =====================================================
-
-def validate_row_counts(staging_conn, dw_conn):
-
+def validate_row_count(staging_conn, dw_conn):
     print("\n[1] ROW COUNT VALIDATION")
 
-    all_passed = True
+    tables = [
+        "dim_calendar",
+        "dim_customer",
+        "dim_item",
+        "fact_revenue"
+    ]
 
-    for table in TABLES:
+    all_pass = True
 
-        staging_count = get_value(
+    for table in tables:
+        staging_count = get_row_count(
             staging_conn,
-            sql.SQL(
-                "SELECT COUNT(*) FROM dw.{}"
-            ).format(sql.Identifier(table))
+            f"dw.{table}"
         )
 
-        dw_count = get_value(
+        dw_count = get_row_count(
             dw_conn,
-            sql.SQL(
-                "SELECT COUNT(*) FROM public.{}"
-            ).format(sql.Identifier(table))
+            f"public.{table}"
         )
 
-        passed = staging_count == dw_count
+        status = staging_count == dw_count
 
-        print_result(
-            table,
-            passed,
-            f"Staging: {staging_count}, DW: {dw_count}"
+        if not status:
+            all_pass = False
+
+        print(
+            f"{table}: {'PASS' if status else 'FAIL'} "
+            f"Staging: {staging_count} "
+            f"DW: {dw_count}"
         )
 
-        if not passed:
-            all_passed = False
-
-    if not all_passed:
-        raise ValueError("Row count validation failed.")
+    return all_pass
 
 
 # =====================================================
-# 4. FACT GRAIN VALIDATION
+# 3. FACT GRAIN VALIDATION
 # =====================================================
 
 def validate_fact_grain(staging_conn, dw_conn):
-
     print("\n[2] FACT GRAIN VALIDATION")
 
-    all_passed = True
-
-    for table, source_query in FACT_GRAIN_CHECKS:
-
-        expected_count = get_value(
+    expected_counts = {
+        "Membership": get_value(
             staging_conn,
-            source_query
-        )
+            """
+            SELECT COUNT(*)
+            FROM oltp.member
+            WHERE msdatepayed IS NOT NULL
+            """
+        ),
 
-        actual_count = get_value(
+        "Guest Pass": get_value(
+            staging_conn,
+            """
+            SELECT COUNT(*)
+            FROM oltp.one_day_guest_pass
+            """
+        ),
+
+        "Merchandise": get_value(
+            staging_conn,
+            """
+            SELECT COUNT(*)
+            FROM oltp.sold_via
+            """
+        ),
+
+        "Special Event": get_value(
+            staging_conn,
+            """
+            SELECT COUNT(*)
+            FROM dw.fact_revenue f
+            JOIN dw.dim_item i
+                ON f.item_key = i.item_key
+            WHERE i.category = 'Special Event'
+            """
+        )
+    }
+
+    category_filter = {
+        "Membership": "Membership",
+        "Guest Pass": "One Day Pass",
+        "Merchandise": "Merchandise",
+        "Special Event": "Special Event"
+    }
+
+    all_pass = True
+
+    for category, expected in expected_counts.items():
+        actual = get_value(
             dw_conn,
-            sql.SQL(
-                "SELECT COUNT(*) FROM public.{}"
-            ).format(sql.Identifier(table))
+            """
+            SELECT COUNT(*)
+            FROM public.fact_revenue f
+            JOIN public.dim_item i
+                ON f.item_key = i.item_key
+            WHERE i.category = %s
+            """,
+            (category_filter[category],)
         )
 
-        passed = expected_count == actual_count
+        status = expected == actual
 
-        print_result(
-            table,
-            passed,
-            f"Expected: {expected_count}, Actual: {actual_count}"
+        if not status:
+            all_pass = False
+
+        print(
+            f"{category}: {'PASS' if status else 'FAIL'} "
+            f"Expected: {expected} Actual: {actual}"
         )
 
-        if not passed:
-            all_passed = False
+    expected_total = sum(expected_counts.values())
 
-    if not all_passed:
-        raise ValueError("Fact grain validation failed.")
+    actual_total = get_value(
+        dw_conn,
+        """
+        SELECT COUNT(*)
+        FROM public.fact_revenue
+        """
+    )
+
+    total_status = expected_total == actual_total
+
+    if not total_status:
+        all_pass = False
+
+    print(
+        f"TOTAL FACT GRAIN: {'PASS' if total_status else 'FAIL'} "
+        f"Expected: {expected_total} Actual: {actual_total}"
+    )
+
+    return all_pass
 
 
 # =====================================================
-# 5. REVENUE VALIDATION
+# 4. REVENUE VALIDATION
 # =====================================================
 
 def validate_revenue(staging_conn, dw_conn):
-
     print("\n[3] REVENUE VALIDATION")
 
-    # Expected revenue from OLTP source
+    expected_revenue = {
+        "Membership": get_value(
+            staging_conn,
+            """
+            SELECT COALESCE(SUM(mp.mshpprice), 0)
+            FROM oltp.member m
+            JOIN oltp.membership mp
+                ON m.mshpid = mp.mshpid
+            WHERE m.msdatepayed IS NOT NULL
+            """
+        ),
 
-    expected_membership = get_value(
-        staging_conn,
-        """
-        SELECT COALESCE(SUM(ms.mshpprice), 0)
-        FROM oltp.member m
-        JOIN oltp.membership ms
-            ON m.mshpid = ms.mshpid
-        WHERE m.msdatepayed IS NOT NULL
-        """
-    )
+        "Guest Pass": get_value(
+            staging_conn,
+            """
+            SELECT COALESCE(SUM(pc.price), 0)
+            FROM oltp.one_day_guest_pass gp
+            JOIN oltp.one_day_pass_category pc
+                ON gp.passcatid = pc.passcatid
+            """
+        ),
 
-    expected_guest_pass = get_value(
-        staging_conn,
-        """
-        SELECT COALESCE(SUM(pc.price), 0)
-        FROM oltp.one_day_guest_pass gp
-        JOIN oltp.one_day_pass_category pc
-            ON gp.passcatid = pc.passcatid
-        """
-    )
+        "Merchandise": get_value(
+            staging_conn,
+            """
+            SELECT COALESCE(
+                SUM(sv.quantity * m.mrchprice), 0
+            )
+            FROM oltp.sold_via sv
+            JOIN oltp.merchandise m
+                ON sv.mrchid = m.mrchid
+            """
+        ),
 
-    expected_merchandise = get_value(
-        staging_conn,
-        """
-        SELECT COALESCE(
-            SUM(sv.quantity * m.mrchprice), 0
+        "Special Event": get_value(
+            staging_conn,
+            """
+            SELECT COALESCE(SUM(f.amount), 0)
+            FROM dw.fact_revenue f
+            JOIN dw.dim_item i
+                ON f.item_key = i.item_key
+            WHERE i.category = 'Special Event'
+            """
         )
-        FROM oltp.sold_via sv
-        JOIN oltp.merchandise m
-            ON sv.mrchid = m.mrchid
-        """
-    )
-
-    # Special Events comes from the Excel source.
-    # Compare staging DW with final DW.
-
-    expected_event = get_value(
-        staging_conn,
-        """
-        SELECT COALESCE(SUM(amount_charged), 0)
-        FROM dw.fact_event_sales
-        """
-    )
-
-    expected_totals = {
-        "Membership": expected_membership,
-        "Guest Pass": expected_guest_pass,
-        "Merchandise": expected_merchandise,
-        "Special Events": expected_event
     }
 
-    target_queries = {
-        "Membership": """
-            SELECT COALESCE(SUM(membership_amount), 0)
-            FROM public.fact_membership_sales
-        """,
-        "Guest Pass": """
-            SELECT COALESCE(SUM(sales_amount), 0)
-            FROM public.fact_guest_pass_sales
-        """,
-        "Merchandise": """
-            SELECT COALESCE(SUM(sales_amount), 0)
-            FROM public.fact_merchandise_sales
-        """,
-        "Special Events": """
-            SELECT COALESCE(SUM(amount_charged), 0)
-            FROM public.fact_event_sales
-        """
+    category_filter = {
+        "Membership": "Membership",
+        "Guest Pass": "One Day Pass",
+        "Merchandise": "Merchandise",
+        "Special Event": "Special Event"
     }
 
-    all_passed = True
+    all_pass = True
 
-    actual_totals = {}
-
-    for category, query in target_queries.items():
-
-        actual = get_value(dw_conn, query)
-        expected = expected_totals[category]
-
-        passed = actual == expected
-
-        print_result(
-            category,
-            passed,
-            f"Expected: {expected}, Actual: {actual}"
+    for category, expected in expected_revenue.items():
+        actual = get_value(
+            dw_conn,
+            """
+            SELECT COALESCE(SUM(f.amount), 0)
+            FROM public.fact_revenue f
+            JOIN public.dim_item i
+                ON f.item_key = i.item_key
+            WHERE i.category = %s
+            """,
+            (category_filter[category],)
         )
 
-        actual_totals[category] = actual
+        status = float(expected) == float(actual)
 
-        if not passed:
-            all_passed = False
+        if not status:
+            all_pass = False
+
+        print(
+            f"{category}: {'PASS' if status else 'FAIL'} "
+            f"Expected: {expected} Actual: {actual}"
+        )
 
     expected_total = sum(
-        expected_totals.values(), Decimal("0")
+        float(value)
+        for value in expected_revenue.values()
     )
 
-    actual_total = sum(
-        actual_totals.values(), Decimal("0")
+    actual_total = get_value(
+        dw_conn,
+        """
+        SELECT COALESCE(SUM(amount), 0)
+        FROM public.fact_revenue
+        """
     )
 
-    total_passed = actual_total == expected_total
-
-    print_result(
-        "TOTAL REVENUE",
-        total_passed,
-        f"Expected: {expected_total}, Actual: {actual_total}"
+    total_status = (
+        round(expected_total, 2) == round(float(actual_total), 2)
     )
 
-    if not all_passed or not total_passed:
-        raise ValueError("Revenue validation failed.")
+    if not total_status:
+        all_pass = False
+
+    print(
+        f"TOTAL REVENUE: {'PASS' if total_status else 'FAIL'} "
+        f"Expected: {expected_total:.2f} "
+        f"Actual: {float(actual_total):.2f}"
+    )
+
+    return all_pass
 
 
 # =====================================================
-# 6. REFERENTIAL INTEGRITY VALIDATION
+# 5. REFERENTIAL INTEGRITY VALIDATION
 # =====================================================
 
 def validate_referential_integrity(dw_conn):
-
     print("\n[4] REFERENTIAL INTEGRITY VALIDATION")
 
-    checks = [
-        (
-            "fact_membership_sales -> dim_date",
-            """
+    checks = {
+        "Calendar FK": """
             SELECT COUNT(*)
-            FROM public.fact_membership_sales f
-            LEFT JOIN public.dim_date d
-                ON f.date_key = d.date_key
-            WHERE d.date_key IS NULL
-            """
-        ),
-        (
-            "fact_membership_sales -> dim_member",
-            """
-            SELECT COUNT(*)
-            FROM public.fact_membership_sales f
-            LEFT JOIN public.dim_member d
-                ON f.member_key = d.member_key
-            WHERE d.member_key IS NULL
-            """
-        ),
-        (
-            "fact_membership_sales -> dim_membership",
-            """
-            SELECT COUNT(*)
-            FROM public.fact_membership_sales f
-            LEFT JOIN public.dim_membership d
-                ON f.membership_key = d.membership_key
-            WHERE d.membership_key IS NULL
-            """
-        ),
-        (
-            "fact_guest_pass_sales -> dimensions",
-            """
-            SELECT COUNT(*)
-            FROM public.fact_guest_pass_sales f
-            LEFT JOIN public.dim_date d
-                ON f.date_key = d.date_key
-            LEFT JOIN public.dim_member m
-                ON f.member_key = m.member_key
-            LEFT JOIN public.dim_pass_category p
-                ON f.pass_category_key = p.pass_category_key
-            WHERE d.date_key IS NULL
-               OR m.member_key IS NULL
-               OR p.pass_category_key IS NULL
-            """
-        ),
-        (
-            "fact_merchandise_sales -> dimensions",
-            """
-            SELECT COUNT(*)
-            FROM public.fact_merchandise_sales f
-            LEFT JOIN public.dim_date d
-                ON f.date_key = d.date_key
-            LEFT JOIN public.dim_member m
-                ON f.member_key = m.member_key
-            LEFT JOIN public.dim_merchandise p
-                ON f.merchandise_key = p.merchandise_key
-            WHERE d.date_key IS NULL
-               OR m.member_key IS NULL
-               OR p.merchandise_key IS NULL
-            """
-        ),
-        (
-            "fact_event_sales -> dimensions",
-            """
-            SELECT COUNT(*)
-            FROM public.fact_event_sales f
-            LEFT JOIN public.dim_date d
-                ON f.date_key = d.date_key
-            LEFT JOIN public.dim_corporate_customer c
-                ON f.corporate_customer_key =
-                   c.corporate_customer_key
-            LEFT JOIN public.dim_event_type e
-                ON f.event_type_key = e.event_type_key
-            WHERE d.date_key IS NULL
-               OR c.corporate_customer_key IS NULL
-               OR e.event_type_key IS NULL
-            """
-        )
-    ]
+            FROM public.fact_revenue f
+            LEFT JOIN public.dim_calendar d
+                ON f.calendar_key = d.calendar_key
+            WHERE d.calendar_key IS NULL
+        """,
 
-    all_passed = True
+        "Customer FK": """
+            SELECT COUNT(*)
+            FROM public.fact_revenue f
+            LEFT JOIN public.dim_customer d
+                ON f.cust_key = d.cust_key
+            WHERE d.cust_key IS NULL
+        """,
 
-    for name, query in checks:
+        "Item FK": """
+            SELECT COUNT(*)
+            FROM public.fact_revenue f
+            LEFT JOIN public.dim_item d
+                ON f.item_key = d.item_key
+            WHERE d.item_key IS NULL
+        """
+    }
 
-        missing = get_value(dw_conn, query)
-        passed = missing == 0
+    all_pass = True
 
-        print_result(
-            name,
-            passed,
-            f"Missing references: {missing}"
+    for name, query in checks.items():
+        invalid_count = get_value(dw_conn, query)
+
+        status = invalid_count == 0
+
+        if not status:
+            all_pass = False
+
+        print(
+            f"{name}: {'PASS' if status else 'FAIL'} "
+            f"Invalid rows: {invalid_count}"
         )
 
-        if not passed:
-            all_passed = False
-
-    if not all_passed:
-        raise ValueError("Referential integrity validation failed.")
+    return all_pass
 
 
 # =====================================================
-# 7. DUPLICATE VALIDATION
+# 6. DUPLICATE BUSINESS KEY VALIDATION
 # =====================================================
 
 def validate_duplicates(dw_conn):
+    print("\n[5] DUPLICATE VALIDATION")
 
-    print("\n[5] DUPLICATE BUSINESS KEY VALIDATION")
+    checks = {
+        "dim_calendar": """
+            SELECT COUNT(*)
+            FROM (
+                SELECT calendar_key
+                FROM public.dim_calendar
+                GROUP BY calendar_key
+                HAVING COUNT(*) > 1
+            ) duplicate_data
+        """,
 
-    checks = [
-        ("dim_member", "membid"),
-        ("dim_membership", "mshpid"),
-        ("dim_pass_category", "passcatid"),
-        ("dim_merchandise", "mrchid"),
-        ("dim_corporate_customer", "corporate_customer_id"),
-        ("dim_event_type", "event_type_code"),
-        ("dim_date", "date_key")
-    ]
+        "dim_customer": """
+            SELECT COUNT(*)
+            FROM (
+                SELECT cust_id
+                FROM public.dim_customer
+                GROUP BY cust_id
+                HAVING COUNT(*) > 1
+            ) duplicate_data
+        """,
 
-    all_passed = True
+        "dim_item": """
+            SELECT COUNT(*)
+            FROM (
+                SELECT item_id
+                FROM public.dim_item
+                GROUP BY item_id
+                HAVING COUNT(*) > 1
+            ) duplicate_data
+        """
+    }
 
-    with dw_conn.cursor() as cur:
+    all_pass = True
 
-        for table, column in checks:
+    for table, query in checks.items():
+        duplicate_count = get_value(dw_conn, query)
 
-            query = sql.SQL(
-                """
-                SELECT COUNT(*)
-                FROM (
-                    SELECT {}
-                    FROM public.{}
-                    GROUP BY {}
-                    HAVING COUNT(*) > 1
-                ) AS duplicates
-                """
-            ).format(
-                sql.Identifier(column),
-                sql.Identifier(table),
-                sql.Identifier(column)
-            )
+        status = duplicate_count == 0
 
-            cur.execute(query)
-            duplicate_count = cur.fetchone()[0]
+        if not status:
+            all_pass = False
 
-            passed = duplicate_count == 0
+        print(
+            f"{table}: {'PASS' if status else 'FAIL'} "
+            f"Duplicates: {duplicate_count}"
+        )
 
-            print_result(
-                f"{table}.{column}",
-                passed,
-                f"Duplicate keys: {duplicate_count}"
-            )
-
-            if not passed:
-                all_passed = False
-
-    if not all_passed:
-        raise ValueError("Duplicate validation failed.")
-
-
-# =====================================================
-# 8. NULL VALIDATION
-# =====================================================
-
-def validate_nulls(dw_conn):
-
-    print("\n[6] REQUIRED NULL VALIDATION")
-
-    checks = [
-        ("dim_date", ["date_key", "full_date"]),
-        ("dim_member", ["member_key", "membid"]),
-        ("dim_membership", ["membership_key", "mshpid"]),
-        ("dim_pass_category", ["pass_category_key", "passcatid"]),
-        ("dim_merchandise", ["merchandise_key", "mrchid"]),
-        ("dim_corporate_customer", [
-            "corporate_customer_key",
-            "corporate_customer_id"
-        ]),
-        ("dim_event_type", ["event_type_key", "event_type_code"]),
-        ("fact_membership_sales", [
-            "membership_sales_key",
-            "date_key",
-            "member_key",
-            "membership_key",
-            "membid"
-        ]),
-        ("fact_guest_pass_sales", [
-            "guest_pass_sales_key",
-            "date_key",
-            "member_key",
-            "pass_category_key",
-            "passid",
-            "pass_count"
-        ]),
-        ("fact_merchandise_sales", [
-            "merchandise_sales_key",
-            "date_key",
-            "member_key",
-            "merchandise_key",
-            "strid",
-            "quantity"
-        ]),
-        ("fact_event_sales", [
-            "event_sales_key",
-            "date_key",
-            "corporate_customer_key",
-            "event_type_key"
-        ])
-    ]
-
-    all_passed = True
-
-    with dw_conn.cursor() as cur:
-
-        for table, columns in checks:
-
-            null_conditions = sql.SQL(" OR ").join(
-                sql.SQL("{} IS NULL").format(
-                    sql.Identifier(column)
-                )
-                for column in columns
-            )
-
-            query = sql.SQL(
-                "SELECT COUNT(*) FROM public.{} WHERE {}"
-            ).format(
-                sql.Identifier(table),
-                null_conditions
-            )
-
-            cur.execute(query)
-            null_count = cur.fetchone()[0]
-
-            passed = null_count == 0
-
-            print_result(
-                table,
-                passed,
-                f"Rows with required NULL values: {null_count}"
-            )
-
-            if not passed:
-                all_passed = False
-
-    if not all_passed:
-        raise ValueError("NULL validation failed.")
+    return all_pass
 
 
 # =====================================================
-# 9. MAIN VALIDATION PROCESS
+# 7. NULL VALUE VALIDATION
+# =====================================================
+
+def validate_null_values(dw_conn):
+    print("\n[6] NULL VALUE VALIDATION")
+
+    checks = {
+        "dim_calendar": """
+            SELECT COUNT(*)
+            FROM public.dim_calendar
+            WHERE calendar_key IS NULL
+               OR full_date IS NULL
+        """,
+
+        "dim_customer": """
+            SELECT COUNT(*)
+            FROM public.dim_customer
+            WHERE cust_key IS NULL
+               OR cust_id IS NULL
+        """,
+
+        "dim_item": """
+            SELECT COUNT(*)
+            FROM public.dim_item
+            WHERE item_key IS NULL
+               OR item_id IS NULL
+        """,
+
+        "fact_revenue": """
+            SELECT COUNT(*)
+            FROM public.fact_revenue
+            WHERE calendar_key IS NULL
+               OR cust_key IS NULL
+               OR item_key IS NULL
+               OR amount IS NULL
+               OR quant IS NULL
+        """
+    }
+
+    all_pass = True
+
+    for table, query in checks.items():
+        null_count = get_value(dw_conn, query)
+
+        status = null_count == 0
+
+        if not status:
+            all_pass = False
+
+        print(
+            f"{table}: {'PASS' if status else 'FAIL'} "
+            f"NULL rows: {null_count}"
+        )
+
+    return all_pass
+
+
+# =====================================================
+# 8. MAIN VALIDATION
 # =====================================================
 
 def validate_data():
-
     staging_conn = None
     dw_conn = None
-
-    print("\n" + "=" * 55)
-    print("START VALIDATION")
-    print("=" * 55)
 
     try:
         staging_conn = get_connection("staging_db")
         dw_conn = get_connection("dw_db")
 
-        validate_row_counts(staging_conn, dw_conn)
-        validate_fact_grain(staging_conn, dw_conn)
-        validate_revenue(staging_conn, dw_conn)
-        validate_referential_integrity(dw_conn)
-        validate_duplicates(dw_conn)
-        validate_nulls(dw_conn)
+        print("=" * 50)
+        print("START VALIDATION")
+        print("=" * 50)
 
-        print("\n" + "=" * 55)
-        print("VALIDATION SUCCESS")
-        print("All validation checks passed.")
-        print("=" * 55)
+        results = []
+
+        results.append(
+            validate_row_count(staging_conn, dw_conn)
+        )
+
+        results.append(
+            validate_fact_grain(staging_conn, dw_conn)
+        )
+
+        results.append(
+            validate_revenue(staging_conn, dw_conn)
+        )
+
+        results.append(
+            validate_referential_integrity(dw_conn)
+        )
+
+        results.append(
+            validate_duplicates(dw_conn)
+        )
+
+        results.append(
+            validate_null_values(dw_conn)
+        )
+
+        print("\n" + "=" * 50)
+
+        if all(results):
+            print("VALIDATION SUCCESSFUL")
+        else:
+            print("VALIDATION FAILED")
+
+        print("=" * 50)
+
+        return all(results)
 
     except Exception as error:
-
-        print("\n" + "=" * 55)
-        print("VALIDATION FAILED")
-        print(f"Error: {error}")
-        print("=" * 55)
-
+        print(f"\nVALIDATION ERROR: {error}")
         raise
 
     finally:
-
-        if staging_conn is not None:
+        if staging_conn:
             staging_conn.close()
 
-        if dw_conn is not None:
+        if dw_conn:
             dw_conn.close()
 
 

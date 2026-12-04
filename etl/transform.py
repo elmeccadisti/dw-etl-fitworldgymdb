@@ -6,7 +6,11 @@ Database : staging_db
 Source   : staging_db.oltp
 Target   : staging_db.dw
 
-Transformation is performed entirely inside staging_db.
+Final star schema:
+- dim_calendar
+- dim_customer
+- dim_item
+- fact_revenue
 """
 
 import time
@@ -21,19 +25,25 @@ from etl.db import get_connection
 EVENT_DATA = [
     {
         "customer_id": "CC1",
-        "customer_name": "Sears, Chicago 60640",
-        "event_code": "L-A",
-        "event_name": "All Day Rental",
+        "customer_name": "Sears",
+        "zip": "60640",
+        "item_id": "EVENT-L-A",
+        "item_category": "Special Event",
+        "item_type": "All Day Rental",
         "event_date": date(2004, 1, 4),
-        "amount": 3500
+        "amount": 3500,
+        "quantity": 1
     },
     {
         "customer_id": "CC2",
-        "customer_name": "Boeing, Chicago 60611",
-        "event_code": "L-H",
-        "event_name": "Half Day Rental",
+        "customer_name": "Boeing",
+        "zip": "60611",
+        "item_id": "EVENT-L-H",
+        "item_category": "Special Event",
+        "item_type": "Half Day Rental",
         "event_date": date(2004, 1, 5),
-        "amount": 2200
+        "amount": 2200,
+        "quantity": 1
     }
 ]
 
@@ -49,17 +59,10 @@ def clear_dw_tables(conn):
     with conn.cursor() as cur:
         cur.execute("""
             TRUNCATE TABLE
-                dw.fact_event_sales,
-                dw.fact_merchandise_sales,
-                dw.fact_guest_pass_sales,
-                dw.fact_membership_sales,
-                dw.dim_event_type,
-                dw.dim_corporate_customer,
-                dw.dim_merchandise,
-                dw.dim_pass_category,
-                dw.dim_membership,
-                dw.dim_member,
-                dw.dim_date
+                dw.fact_revenue,
+                dw.dim_item,
+                dw.dim_customer,
+                dw.dim_calendar
             RESTART IDENTITY CASCADE
         """)
 
@@ -111,12 +114,12 @@ def execute_many_transform(conn, table_name, query, rows):
 
 
 # =====================================================
-# 4. DIMENSION DATE
+# 4. DIMENSION CALENDAR
 # =====================================================
 
-def transform_dim_date(conn):
+def transform_dim_calendar(conn):
 
-    print("\nTransforming dim_date...")
+    print("\nTransforming dim_calendar...")
 
     with conn.cursor() as cur:
 
@@ -136,6 +139,7 @@ def transform_dim_date(conn):
                 SELECT saledate
                 FROM oltp.sale_transaction
             ) AS dates
+            WHERE dt IS NOT NULL
         """)
 
         min_date, max_date = cur.fetchone()
@@ -160,303 +164,349 @@ def transform_dim_date(conn):
             current_date,
             current_date.day,
             current_date.month,
-            current_date.strftime("%B"),
             (current_date.month - 1) // 3 + 1,
-            current_date.year,
-            current_date.strftime("%A"),
-            current_date.weekday() >= 5
+            current_date.year
         ))
 
         current_date += timedelta(days=1)
 
     query = """
-        INSERT INTO dw.dim_date (
-            date_key,
+        INSERT INTO dw.dim_calendar (
+            calendar_key,
             full_date,
             day,
             month,
-            month_name,
             quarter,
-            year,
-            day_of_week,
-            weekend_flag
+            year
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s)
     """
 
     execute_many_transform(
         conn,
-        "dim_date",
+        "dim_calendar",
         query,
         rows
     )
 
 
 # =====================================================
-# 5. OTHER DIMENSIONS
+# 5. DIMENSION CUSTOMER
 # =====================================================
 
-def transform_dim_membership(conn):
+def transform_dim_customer(conn):
 
-    query = """
-        INSERT INTO dw.dim_membership (
-            mshpid,
-            mshpname,
-            mshpprice
+    print("\nTransforming dim_customer...")
+
+    # Individual customers from OLTP member
+    query_member = """
+        INSERT INTO dw.dim_customer (
+            cust_id,
+            custname,
+            ccategory,
+            zip
         )
         SELECT
-            mshpid,
-            mshpname,
-            mshpprice
-        FROM oltp.membership
-    """
-
-    execute_transform(conn, "dim_membership", query)
-
-
-def transform_dim_member(conn):
-
-    query = """
-        INSERT INTO dw.dim_member (
-            membid,
+            'MEMBER-' || membid::TEXT,
             membname,
-            membzip
-        )
-        SELECT
-            membid,
-            membname,
-            membzip
+            'Ind',
+            COALESCE(membzip::TEXT, 'Unknown')
         FROM oltp.member
+        ON CONFLICT (cust_id) DO NOTHING
     """
 
-    execute_transform(conn, "dim_member", query)
+    execute_transform(
+        conn,
+        "dim_customer (individual)",
+        query_member
+    )
 
-
-def transform_dim_pass_category(conn):
-
-    query = """
-        INSERT INTO dw.dim_pass_category (
-            passcatid,
-            catname,
-            price
+    # Corporate customers from special events
+    query_corporate = """
+        INSERT INTO dw.dim_customer (
+            cust_id,
+            custname,
+            ccategory,
+            zip
         )
-        SELECT
-            passcatid,
-            catname,
-            price
-        FROM oltp.one_day_pass_category
-    """
-
-    execute_transform(conn, "dim_pass_category", query)
-
-
-def transform_dim_merchandise(conn):
-
-    query = """
-        INSERT INTO dw.dim_merchandise (
-            mrchid,
-            mrchname,
-            mrchprice
-        )
-        SELECT
-            mrchid,
-            mrchname,
-            mrchprice
-        FROM oltp.merchandise
-    """
-
-    execute_transform(conn, "dim_merchandise", query)
-
-
-def transform_dim_corporate_customer(conn):
-
-    query = """
-        INSERT INTO dw.dim_corporate_customer (
-            corporate_customer_id,
-            customer_name_location
-        )
-        VALUES (%s, %s)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (cust_id) DO NOTHING
     """
 
     rows = [
         (
-            event["customer_id"],
-            event["customer_name"]
+            "CORP-" + event["customer_id"],
+            event["customer_name"],
+            "Corp",
+            event["zip"]
         )
         for event in EVENT_DATA
     ]
 
     execute_many_transform(
         conn,
-        "dim_corporate_customer",
-        query,
+        "dim_customer (corporate)",
+        query_corporate,
         rows
     )
 
 
-def transform_dim_event_type(conn):
+# =====================================================
+# 6. DIMENSION ITEM
+# =====================================================
 
-    query = """
-        INSERT INTO dw.dim_event_type (
-            event_type_code,
-            event_type_name
+def transform_dim_item(conn):
+
+    print("\nTransforming dim_item...")
+
+    # Membership items
+    query_membership = """
+        INSERT INTO dw.dim_item (
+            item_id,
+            category,
+            type
         )
-        VALUES (%s, %s)
+        SELECT
+            'MEM-' || mshpid,
+            'Membership',
+            mshpname
+        FROM oltp.membership
+        ON CONFLICT (item_id) DO NOTHING
+    """
+
+    execute_transform(
+        conn,
+        "dim_item (membership)",
+        query_membership
+    )
+
+    # One-day pass items
+    query_pass = """
+        INSERT INTO dw.dim_item (
+            item_id,
+            category,
+            type
+        )
+        SELECT
+            'PASS-' || passcatid,
+            'One Day Pass',
+            catname
+        FROM oltp.one_day_pass_category
+        ON CONFLICT (item_id) DO NOTHING
+    """
+
+    execute_transform(
+        conn,
+        "dim_item (one day pass)",
+        query_pass
+    )
+
+    # Merchandise items
+    query_merchandise = """
+        INSERT INTO dw.dim_item (
+            item_id,
+            category,
+            type
+        )
+        SELECT
+            'MERCH-' || mrchid,
+            'Merchandise',
+            mrchname
+        FROM oltp.merchandise
+        ON CONFLICT (item_id) DO NOTHING
+    """
+
+    execute_transform(
+        conn,
+        "dim_item (merchandise)",
+        query_merchandise
+    )
+
+    # Special event items
+    query_event = """
+        INSERT INTO dw.dim_item (
+            item_id,
+            category,
+            type
+        )
+        VALUES (%s, %s, %s)
+        ON CONFLICT (item_id) DO NOTHING
     """
 
     event_types = {}
 
     for event in EVENT_DATA:
-        event_types[event["event_code"]] = event["event_name"]
+        event_types[event["item_id"]] = (
+            event["item_category"],
+            event["item_type"]
+        )
 
-    rows = list(event_types.items())
+    rows = [
+        (item_id, category, item_type)
+        for item_id, (category, item_type)
+        in event_types.items()
+    ]
 
     execute_many_transform(
         conn,
-        "dim_event_type",
-        query,
+        "dim_item (special event)",
+        query_event,
         rows
     )
 
 
 # =====================================================
-# 6. FACT TABLES
+# 7. FACT REVENUE
 # =====================================================
 
-def transform_fact_membership_sales(conn):
+def transform_fact_revenue(conn):
 
-    query = """
-        INSERT INTO dw.fact_membership_sales (
-            date_key,
-            member_key,
-            membership_key,
-            membid,
-            membership_amount
+    print("\nTransforming fact_revenue...")
+
+    # -------------------------------------------------
+    # A. Membership revenue
+    # Grain: one row per membership payment
+    # -------------------------------------------------
+
+    query_membership = """
+        INSERT INTO dw.fact_revenue (
+            calendar_key,
+            cust_key,
+            item_key,
+            amount,
+            quant
         )
         SELECT
-            d.date_key,
-            dm.member_key,
-            ms.membership_key,
-            m.membid,
-            ms.mshpprice
+            d.calendar_key,
+            c.cust_key,
+            i.item_key,
+            mp.mshpprice,
+            1
         FROM oltp.member m
-        JOIN dw.dim_date d
+        JOIN oltp.membership mp
+            ON m.mshpid = mp.mshpid
+        JOIN dw.dim_calendar d
             ON d.full_date = m.msdatepayed
-        JOIN dw.dim_member dm
-            ON dm.membid = m.membid
-        JOIN dw.dim_membership ms
-            ON ms.mshpid = m.mshpid
+        JOIN dw.dim_customer c
+            ON c.cust_id = 'MEMBER-' || m.membid::TEXT
+        JOIN dw.dim_item i
+            ON i.item_id = 'MEM-' || m.mshpid
         WHERE m.msdatepayed IS NOT NULL
     """
 
     execute_transform(
         conn,
-        "fact_membership_sales",
-        query
+        "fact_revenue (membership)",
+        query_membership
     )
 
+    # -------------------------------------------------
+    # B. Guest pass revenue
+    # Grain: one row per guest pass
+    # -------------------------------------------------
 
-def transform_fact_guest_pass_sales(conn):
-
-    query = """
-        INSERT INTO dw.fact_guest_pass_sales (
-            date_key,
-            member_key,
-            pass_category_key,
-            passid,
-            pass_count,
-            unit_price,
-            sales_amount
+    query_guest_pass = """
+        INSERT INTO dw.fact_revenue (
+            calendar_key,
+            cust_key,
+            item_key,
+            amount,
+            quant
         )
         SELECT
-            d.date_key,
-            dm.member_key,
-            pc.pass_category_key,
-            gp.passid,
-            1,
+            d.calendar_key,
+            c.cust_key,
+            i.item_key,
             pc.price,
-            pc.price
+            1
         FROM oltp.one_day_guest_pass gp
-        JOIN dw.dim_date d
+        JOIN dw.dim_calendar d
             ON d.full_date = gp.passdate
-        JOIN dw.dim_member dm
-            ON dm.membid = gp.membid
-        JOIN dw.dim_pass_category pc
+        JOIN dw.dim_customer c
+            ON c.cust_id = 'MEMBER-' || gp.membid::TEXT
+        JOIN dw.dim_item i
+            ON i.item_id = 'PASS-' || gp.passcatid
+        JOIN oltp.one_day_pass_category pc
             ON pc.passcatid = gp.passcatid
     """
 
     execute_transform(
         conn,
-        "fact_guest_pass_sales",
-        query
+        "fact_revenue (guest pass)",
+        query_guest_pass
     )
 
+    # -------------------------------------------------
+    # C. Merchandise revenue
+    # Grain: one row per merchandise item per transaction
+    # -------------------------------------------------
 
-def transform_fact_merchandise_sales(conn):
-
-    query = """
-        INSERT INTO dw.fact_merchandise_sales (
-            date_key,
-            member_key,
-            merchandise_key,
-            strid,
-            quantity,
-            unit_price,
-            sales_amount
+    query_merchandise = """
+        INSERT INTO dw.fact_revenue (
+            calendar_key,
+            cust_key,
+            item_key,
+            amount,
+            quant
         )
         SELECT
-            d.date_key,
-            dm.member_key,
-            merch.merchandise_key,
-            st.strid,
-            sv.quantity,
-            merch.mrchprice,
-            sv.quantity * merch.mrchprice
+            d.calendar_key,
+            c.cust_key,
+            i.item_key,
+            sv.quantity * merch.mrchprice,
+            sv.quantity
         FROM oltp.sold_via sv
         JOIN oltp.sale_transaction st
             ON st.strid = sv.strid
-        JOIN dw.dim_date d
+        JOIN dw.dim_calendar d
             ON d.full_date = st.saledate
-        JOIN dw.dim_member dm
-            ON dm.membid = st.membid
-        JOIN dw.dim_merchandise merch
+        JOIN dw.dim_customer c
+            ON c.cust_id = 'MEMBER-' || st.membid::TEXT
+        JOIN dw.dim_item i
+            ON i.item_id = 'MERCH-' || sv.mrchid
+        JOIN oltp.merchandise merch
             ON merch.mrchid = sv.mrchid
     """
 
     execute_transform(
         conn,
-        "fact_merchandise_sales",
-        query
+        "fact_revenue (merchandise)",
+        query_merchandise
     )
 
+    # -------------------------------------------------
+    # D. Special event revenue
+    # Grain: one row per special event rental
+    # -------------------------------------------------
 
-def transform_fact_event_sales(conn):
-
-    query = """
-        INSERT INTO dw.fact_event_sales (
-            date_key,
-            corporate_customer_key,
-            event_type_key,
-            amount_charged
+    query_event = """
+        INSERT INTO dw.fact_revenue (
+            calendar_key,
+            cust_key,
+            item_key,
+            amount,
+            quant
         )
         SELECT
-            d.date_key,
-            cc.corporate_customer_key,
-            et.event_type_key,
+            d.calendar_key,
+            c.cust_key,
+            i.item_key,
+            %s,
             %s
-        FROM dw.dim_date d
-        JOIN dw.dim_corporate_customer cc
-            ON cc.corporate_customer_id = %s
-        JOIN dw.dim_event_type et
-            ON et.event_type_code = %s
+        FROM dw.dim_calendar d
+        JOIN dw.dim_customer c
+            ON c.cust_id = %s
+        JOIN dw.dim_item i
+            ON i.item_id = %s
         WHERE d.full_date = %s
     """
 
     rows = [
         (
             event["amount"],
-            event["customer_id"],
-            event["event_code"],
+            event["quantity"],
+            "CORP-" + event["customer_id"],
+            event["item_id"],
             event["event_date"]
         )
         for event in EVENT_DATA
@@ -464,14 +514,14 @@ def transform_fact_event_sales(conn):
 
     execute_many_transform(
         conn,
-        "fact_event_sales",
-        query,
+        "fact_revenue (special event)",
+        query_event,
         rows
     )
 
 
 # =====================================================
-# 7. VALIDATION
+# 8. VALIDATION
 # =====================================================
 
 def validate_transform(conn):
@@ -479,17 +529,10 @@ def validate_transform(conn):
     print("\nValidating transformed data...")
 
     tables = [
-        "dim_date",
-        "dim_member",
-        "dim_membership",
-        "dim_pass_category",
-        "dim_merchandise",
-        "dim_corporate_customer",
-        "dim_event_type",
-        "fact_membership_sales",
-        "fact_guest_pass_sales",
-        "fact_merchandise_sales",
-        "fact_event_sales"
+        "dim_calendar",
+        "dim_customer",
+        "dim_item",
+        "fact_revenue"
     ]
 
     with conn.cursor() as cur:
@@ -504,9 +547,72 @@ def validate_transform(conn):
 
             print(f"{table}: {count} rows")
 
+        # Check NULL foreign keys
+        cur.execute("""
+            SELECT COUNT(*)
+            FROM dw.fact_revenue
+            WHERE calendar_key IS NULL
+               OR cust_key IS NULL
+               OR item_key IS NULL
+        """)
+
+        null_count = cur.fetchone()[0]
+
+        if null_count > 0:
+            raise ValueError(
+                f"Found {null_count} fact rows with NULL foreign keys"
+            )
+
+        # Check revenue total
+        cur.execute("""
+            SELECT
+                COUNT(*),
+                SUM(amount),
+                SUM(quant)
+            FROM dw.fact_revenue
+        """)
+
+        fact_count, total_revenue, total_quantity = cur.fetchone()
+
+        print("\nRevenue summary:")
+        print(f"Fact rows       : {fact_count}")
+        print(f"Total revenue   : {total_revenue}")
+        print(f"Total quantity  : {total_quantity}")
+
+        # Check duplicate business keys
+        cur.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT cust_id
+                FROM dw.dim_customer
+                GROUP BY cust_id
+                HAVING COUNT(*) > 1
+            ) duplicates
+        """)
+
+        duplicate_customer = cur.fetchone()[0]
+
+        cur.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT item_id
+                FROM dw.dim_item
+                GROUP BY item_id
+                HAVING COUNT(*) > 1
+            ) duplicates
+        """)
+
+        duplicate_item = cur.fetchone()[0]
+
+        if duplicate_customer > 0 or duplicate_item > 0:
+            raise ValueError("Duplicate business keys detected")
+
+        print("NULL foreign keys : PASS")
+        print("Duplicate keys    : PASS")
+
 
 # =====================================================
-# 8. MAIN TRANSFORMATION PROCESS
+# 9. MAIN TRANSFORMATION PROCESS
 # =====================================================
 
 def transform_data():
@@ -524,31 +630,19 @@ def transform_data():
         # Clear previous transformation results
         clear_dw_tables(conn)
 
-        # Date dimension
-        transform_dim_date(conn)
+        # 1. Calendar dimension
+        transform_dim_calendar(conn)
 
-        # Other dimensions
-        print("\nTransforming other dimensions...")
+        # 2. Other dimensions
+        transform_dim_customer(conn)
+        transform_dim_item(conn)
 
-        transform_dim_membership(conn)
-        transform_dim_member(conn)
-        transform_dim_pass_category(conn)
-        transform_dim_merchandise(conn)
-        transform_dim_corporate_customer(conn)
-        transform_dim_event_type(conn)
+        # 3. Fact table
+        transform_fact_revenue(conn)
 
-        # Fact tables
-        print("\nTransforming fact tables...")
-
-        transform_fact_membership_sales(conn)
-        transform_fact_guest_pass_sales(conn)
-        transform_fact_merchandise_sales(conn)
-        transform_fact_event_sales(conn)
-
-        # Validate
+        # 4. Validation
         validate_transform(conn)
 
-        # Commit transaction
         conn.commit()
 
         print("\n" + "=" * 55)
@@ -574,7 +668,7 @@ def transform_data():
 
 
 # =====================================================
-# 9. EXECUTION
+# 10. EXECUTION
 # =====================================================
 
 if __name__ == "__main__":

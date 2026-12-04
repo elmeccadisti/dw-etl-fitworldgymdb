@@ -9,9 +9,11 @@ Strategy:
     1. Read all data from staging.
     2. Truncate target DW tables.
     3. Load dimensions first.
-    4. Load fact tables.
+    4. Load fact table.
     5. Preserve surrogate keys.
-    6. Commit as one transaction.
+    6. Reset identity sequences.
+    7. Validate row counts.
+    8. Commit as one transaction.
 """
 
 import time
@@ -25,132 +27,51 @@ from etl.db import get_connection
 # 1. LOAD CONFIGURATION
 # =====================================================
 
-# Urutan: dimension tables terlebih dahulu, kemudian fact tables
-
 LOAD_CONFIG = [
     (
-        "dim_date",
+        "dim_calendar",
         [
-            "date_key",
+            "calendar_key",
             "full_date",
             "day",
             "month",
-            "month_name",
             "quarter",
-            "year",
-            "day_of_week",
-            "weekend_flag"
+            "year"
         ],
         None
     ),
     (
-        "dim_member",
+        "dim_customer",
         [
-            "member_key",
-            "membid",
-            "membname",
-            "membzip"
+            "cust_key",
+            "cust_id",
+            "custname",
+            "ccategory",
+            "zip"
         ],
-        "member_key"
+        "cust_key"
     ),
     (
-        "dim_membership",
+        "dim_item",
         [
-            "membership_key",
-            "mshpid",
-            "mshpname",
-            "mshpprice"
+            "item_key",
+            "item_id",
+            "category",
+            "type"
         ],
-        "membership_key"
+        "item_key"
     ),
     (
-        "dim_pass_category",
+        "fact_revenue",
         [
-            "pass_category_key",
-            "passcatid",
-            "catname",
-            "price"
+            "revenue_key",
+            "calendar_key",
+            "cust_key",
+            "item_key",
+            "amount",
+            "quant"
         ],
-        "pass_category_key"
-    ),
-    (
-        "dim_merchandise",
-        [
-            "merchandise_key",
-            "mrchid",
-            "mrchname",
-            "mrchprice"
-        ],
-        "merchandise_key"
-    ),
-    (
-        "dim_corporate_customer",
-        [
-            "corporate_customer_key",
-            "corporate_customer_id",
-            "customer_name_location"
-        ],
-        "corporate_customer_key"
-    ),
-    (
-        "dim_event_type",
-        [
-            "event_type_key",
-            "event_type_code",
-            "event_type_name"
-        ],
-        "event_type_key"
-    ),
-    (
-        "fact_membership_sales",
-        [
-            "membership_sales_key",
-            "date_key",
-            "member_key",
-            "membership_key",
-            "membid",
-            "membership_amount"
-        ],
-        "membership_sales_key"
-    ),
-    (
-        "fact_guest_pass_sales",
-        [
-            "guest_pass_sales_key",
-            "date_key",
-            "member_key",
-            "pass_category_key",
-            "passid",
-            "pass_count",
-            "unit_price",
-            "sales_amount"
-        ],
-        "guest_pass_sales_key"
-    ),
-    (
-        "fact_merchandise_sales",
-        [
-            "merchandise_sales_key",
-            "date_key",
-            "member_key",
-            "merchandise_key",
-            "strid",
-            "quantity",
-            "unit_price",
-            "sales_amount"
-        ],
-        "merchandise_sales_key"
-    ),
-    (
-        "fact_event_sales",
-        [
-            "event_sales_key",
-            "date_key",
-            "corporate_customer_key",
-            "event_type_key",
-            "amount_charged"
-        ],
-        "event_sales_key"
+        "revenue_key"
     )
 ]
 
@@ -165,7 +86,6 @@ def extract_staging_data(conn):
     data = {}
 
     with conn.cursor() as cur:
-
         for table, columns, identity_column in LOAD_CONFIG:
 
             query = sql.SQL(
@@ -348,21 +268,19 @@ def load_data():
         # Connect to staging database
         staging_conn = get_connection("staging_db")
 
-        # Read staging data before modifying target
+        # Read staging data
         staging_data = extract_staging_data(staging_conn)
 
         # Connect to final DW database
         dw_conn = get_connection("dw_db")
+        dw_conn.autocommit = False
 
         try:
-            # Begin target transaction
-            dw_conn.autocommit = False
-
             # Clear target tables
             clear_target_tables(dw_conn)
 
-            # Load all dimensions and facts in configured order
-            print("\nLoading dimensions and fact tables...")
+            # Load dimensions and fact
+            print("\nLoading dimensions and fact table...")
 
             for table, columns, identity_column in LOAD_CONFIG:
 
@@ -373,13 +291,13 @@ def load_data():
                     staging_data[table]
                 )
 
-            # Reset sequences after preserving surrogate keys
+            # Reset identity sequences
             reset_identity_sequences(dw_conn)
 
-            # Validate target row counts
+            # Validate row counts
             validate_loaded_data(dw_conn, staging_data)
 
-            # Commit all changes
+            # Commit transaction
             dw_conn.commit()
 
         except Exception:

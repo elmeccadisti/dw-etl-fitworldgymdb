@@ -62,7 +62,13 @@ def run_pipeline():
         print("STEP 4: VALIDATION")
         print("=" * 60)
 
-        validate_data()
+        validation_result = validate_data()
+
+        if not validation_result:
+            raise RuntimeError(
+                "Data validation failed. "
+                "Please check the validation results."
+            )
 
         # PIPELINE SUCCESS
         end_time = datetime.now()
@@ -91,7 +97,7 @@ def run_pipeline():
         print(f"Start time : {start_time}")
         print(f"End time   : {end_time}")
         print(f"Duration   : {duration:.3f} seconds")
-        print(f"Status     : FAILED")
+        print("Status     : FAILED")
         print(f"Error      : {error}")
 
         raise
